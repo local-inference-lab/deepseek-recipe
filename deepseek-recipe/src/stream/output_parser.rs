@@ -247,8 +247,10 @@ enum Stage {
     /// Inside an `invoke` tag, before a `parameter` tag or the closing tag.
     /// `is_first_argument` holds until the first argument is written.
     ToolCallArguments { is_first_argument: bool },
-    /// The quoted argument name of a `parameter` tag.
-    ToolCallArgumentName,
+    /// The quoted argument name of a `parameter` tag. `first` selects the
+    /// object opener or separator label, and `prefix_len` counts the retained
+    /// `parameter name=` bytes.
+    ToolCallArgumentName { first: bool, prefix_len: usize },
     /// The `string="true|false">` attribute of a `parameter` tag.
     ToolCallArgumentStringAttribute,
     /// The value of a `parameter` tag.
@@ -379,6 +381,9 @@ struct State {
     /// match at the same byte, the first one registered wins.
     match_branches: MatchBranches,
     action_on_unmatched: ActionOnUnmatched,
+    /// Hold unmatched bytes until the next match, so a malformed parameter
+    /// opener can discard them.
+    hold_unmatched: bool,
     /// Number of fed bytes not yet assigned to a segment.
     buffered_len: usize,
 }
@@ -505,33 +510,41 @@ impl State {
             Stage::ToolCallArguments { is_first_argument } => {
                 match_branches.add_literal_branch(
                     "parameter name=",
-                    Stage::ToolCallArgumentName,
-                    if is_first_argument {
-                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::ObjectOpen)
-                    } else {
-                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::ArgumentSeparator)
+                    Stage::ToolCallArgumentName {
+                        first: is_first_argument,
+                        prefix_len: "parameter name=".len(),
                     },
+                    ActionOnMatched::Skip,
                 );
-                match_branches.add_segmented_branch(
-                    &dsml_close_marker,
-                    Stage::ToolCalls,
-                    if is_first_argument {
-                        ActionOnMatched::ToolCallArgumentsEnd { closing_text: "{}" }
-                    } else {
-                        ActionOnMatched::ToolCallArgumentsEnd { closing_text: "}" }
-                    },
-                );
+                for suffix in ["invoke>", " invoke>"] {
+                    let mut marker = dsml_close_marker.to_vec();
+                    marker.push(Segment::Plain(suffix));
+                    match_branches.add_segmented_branch(
+                        &marker,
+                        Stage::ToolCalls,
+                        if is_first_argument {
+                            ActionOnMatched::ToolCallArgumentsEnd { closing_text: "{}" }
+                        } else {
+                            ActionOnMatched::ToolCallArgumentsEnd { closing_text: "}" }
+                        },
+                    );
+                }
                 ActionOnUnmatched::Skip
             }
-            Stage::ToolCallArgumentName => {
+            Stage::ToolCallArgumentName { first, .. } => {
                 match_branches.add_literal_branch(
                     " ",
                     Stage::ToolCallArgumentStringAttribute,
                     ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::KeyValueSeparator),
                 );
-                ActionOnUnmatched::ToolCallArgumentsText {
-                    is_string_value: false,
-                }
+                match_branches.add_literal_branch(
+                    ">",
+                    Stage::ToolCallArguments {
+                        is_first_argument: first,
+                    },
+                    ActionOnMatched::Skip,
+                );
+                ActionOnUnmatched::Skip
             }
             Stage::ToolCallArgumentStringAttribute => {
                 match_branches.add_literal_branch(
@@ -592,10 +605,12 @@ impl State {
                 kind: InvalidTokenKind::ContentAfterFinished,
             },
         };
+        let hold_unmatched = matches!(stage, Stage::ToolCallArgumentName { .. });
         Self {
             stage,
             match_branches,
             action_on_unmatched,
+            hold_unmatched,
             buffered_len: 0,
         }
     }
@@ -621,14 +636,60 @@ impl State {
                 }
             }
             if let Some((matching_len, next_stage, action_on_matched)) = matched_branch {
-                if matching_len < self.buffered_len {
-                    output_actions.push(OutputActionSegment::new(
-                        self.action_on_unmatched,
-                        self.buffered_len - matching_len,
-                    ));
-                }
-                if matching_len > 0 {
-                    output_actions.push(OutputActionSegment::new(action_on_matched, matching_len));
+                if let Stage::ToolCallArgumentName { first, prefix_len } = self.stage {
+                    if matches!(action_on_matched, OutputAction::Skip) {
+                        output_actions.push(OutputActionSegment::new(
+                            OutputAction::Skip,
+                            self.buffered_len,
+                        ));
+                    } else {
+                        let label = if first {
+                            ArgumentsLabel::ObjectOpen
+                        } else {
+                            ArgumentsLabel::ArgumentSeparator
+                        };
+                        let name_len = self.buffered_len - prefix_len - matching_len;
+                        output_actions.push(OutputActionSegment::new(
+                            OutputAction::LabelToolCallArguments(label),
+                            prefix_len,
+                        ));
+                        output_actions.push(OutputActionSegment::new(
+                            OutputAction::ToolCallArgumentsText {
+                                is_string_value: false,
+                            },
+                            name_len,
+                        ));
+                        output_actions.push(OutputActionSegment::new(
+                            action_on_matched,
+                            matching_len,
+                        ));
+                    }
+                } else if matches!(next_stage, Stage::ToolCallArgumentName { .. })
+                    && matches!(action_on_matched, OutputAction::Skip)
+                {
+                    if matching_len < self.buffered_len {
+                        output_actions.push(OutputActionSegment::new(
+                            OutputAction::Skip,
+                            self.buffered_len - matching_len,
+                        ));
+                    }
+                    let mut next = State::new(next_stage, options);
+                    next.buffered_len = matching_len;
+                    *self = next;
+                    continue;
+                } else {
+                    if matching_len < self.buffered_len {
+                        output_actions.push(OutputActionSegment::new(
+                            self.action_on_unmatched,
+                            self.buffered_len - matching_len,
+                        ));
+                    }
+                    if matching_len > 0 {
+                        output_actions.push(OutputActionSegment::new(
+                            action_on_matched,
+                            matching_len,
+                        ));
+                    }
                 }
                 *self = State::new(next_stage, options);
             }
@@ -640,7 +701,7 @@ impl State {
             .map(|branch| branch.state.matching_len())
             .max()
             .unwrap_or(0);
-        if matching_len < self.buffered_len {
+        if matching_len < self.buffered_len && !self.hold_unmatched {
             output_actions.push(OutputActionSegment::new(
                 self.action_on_unmatched,
                 self.buffered_len - matching_len,
@@ -654,7 +715,11 @@ impl State {
         let mut output_actions = Vec::new();
         if self.buffered_len > 0 {
             output_actions.push(OutputActionSegment::new(
-                self.action_on_unmatched,
+                if self.hold_unmatched {
+                    OutputAction::Skip
+                } else {
+                    self.action_on_unmatched
+                },
                 self.buffered_len,
             ));
         }
@@ -884,5 +949,22 @@ mod tests {
     fn default_dsml_label_is_not_recognized_after_override() {
         let actions = actions(custom_options(), "<｜DSML｜invoke name=\"f\"");
         assert!(!actions.contains(&OutputAction::ToolCallBegin));
+    }
+
+    #[test]
+    fn truncated_parameter_name_consumes_all_input() {
+        let text = r#"invoke name="f"><｜DSML｜parameter name="keys"#;
+        let mut parser = OutputParser::new(ParsingOptions {
+            starts_in_tool_calls: true,
+            ..ParsingOptions::default()
+        });
+        let mut consumed: usize = parser
+            .feed(text, ChunkKind::Text)
+            .iter()
+            .map(|segment| segment.byte_len)
+            .sum();
+        let tail = parser.finish();
+        consumed += tail.iter().map(|segment| segment.byte_len).sum::<usize>();
+        assert_eq!(consumed, text.len());
     }
 }

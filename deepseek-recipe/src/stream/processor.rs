@@ -723,6 +723,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untyped_parameter_opener_is_discarded_before_the_typed_parameter() {
+        let block = r#"<｜DSML｜tool_calls>
+<｜DSML｜invoke name="tmux">
+<｜DSML｜parameter name="keys">
+<｜DSML｜parameter name="keys" string="true">h</｜DSML｜parameter>
+<｜DSML｜parameter name="paneId" string="true">%23</｜DSML｜parameter>
+<｜DSML｜parameter name="enter" string="false">false</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(
+            &chunks,
+            &[(
+                "tmux",
+                r#"{"keys": "h", "paneId": "%23", "enter": false}"#,
+            )],
+        );
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn spaced_untyped_parameter_opener_is_discarded() {
+        let block = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="tmux">
+<｜DSML｜ parameter name="keys">
+<｜DSML｜ parameter name="keys" string="true">h</｜DSML｜ parameter>
+<｜DSML｜ parameter name="paneId" string="true">%23</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(&chunks, &[("tmux", r#"{"keys": "h", "paneId": "%23"}"#)]);
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn untyped_opener_after_a_valid_parameter_is_discarded() {
+        let block = r#"<｜DSML｜tool_calls>
+<｜DSML｜invoke name="tmux">
+<｜DSML｜parameter name="paneId" string="true">%23</｜DSML｜parameter>
+<｜DSML｜parameter name="keys">
+<｜DSML｜parameter name="keys" string="true">h</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(&chunks, &[("tmux", r#"{"paneId": "%23", "keys": "h"}"#)]);
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn untyped_opener_with_a_closing_tag_keeps_following_parameters() {
+        let block = r#"<｜DSML｜tool_calls>
+<｜DSML｜invoke name="tmux">
+<｜DSML｜parameter name="keys">h</｜DSML｜parameter>
+<｜DSML｜parameter name="paneId" string="true">%23</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(&chunks, &[("tmux", r#"{"paneId": "%23"}"#)]);
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
     async fn spaced_tags_raw_json_values_and_empty_invokes_are_parsed() {
         let block = r#"<｜DSML｜ calls>
 <｜DSML｜ invoke name="get_current_weather">
