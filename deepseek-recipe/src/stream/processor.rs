@@ -785,6 +785,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_style_opener_before_invoke_close_is_discarded() {
+        let block = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="respond">
+<｜DSML｜ parameter name="title" string="true">pecas cards found · goal 28</｜DSML｜ parameter>
+<｜DSML｜ parameter name="rules" string="false">[{"from": "out", "match": "^[\\d:]+ cards=(?P<cards>\\d+)$"}]</｜DSML｜ parameter>
+<｜DSML｜ parameter name="headline": {"field": "cards", "agg": "last", "unit": "cards", "better": "higher"}</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(
+            &chunks,
+            &[(
+                "respond",
+                r#"{"title": "pecas cards found · goal 28", "rules": [{"from": "out", "match": "^[\\d:]+ cards=(?P<cards>\\d+)$"}]}"#,
+            )],
+        );
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn json_style_opener_keeps_following_parameters() {
+        let block = r#"<｜DSML｜tool_calls>
+<｜DSML｜invoke name="respond">
+<｜DSML｜parameter name="stage": "status", "headline": {"field": "comments", "agg": "last"}</｜DSML｜parameter>
+<｜DSML｜parameter name="title" string="true">t</｜DSML｜parameter>
+<｜DSML｜parameter name="n" string="false">3</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(&chunks, &[("respond", r#"{"title": "t", "n": 3}"#)]);
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn colon_inside_a_typed_parameter_name_is_kept() {
+        let block = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="f">
+<｜DSML｜ parameter name="a:b" string="true">x</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let chunks = parse_characters(block, ParsingOptions::default()).await;
+        assert_tool_calls(&chunks, &[("f", r#"{"a:b": "x"}"#)]);
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
     async fn spaced_tags_raw_json_values_and_empty_invokes_are_parsed() {
         let block = r#"<｜DSML｜ calls>
 <｜DSML｜ invoke name="get_current_weather">
