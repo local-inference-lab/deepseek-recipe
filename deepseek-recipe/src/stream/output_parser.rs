@@ -544,6 +544,15 @@ impl State {
                     },
                     ActionOnMatched::Skip,
                 );
+                // `name="x": value` is a JSON-style opener with no string attribute. Discard it like
+                // the untyped opener above; its value is skipped until the next parameter or invoke.
+                match_branches.add_literal_branch(
+                    "\":",
+                    Stage::ToolCallArguments {
+                        is_first_argument: first,
+                    },
+                    ActionOnMatched::Skip,
+                );
                 ActionOnUnmatched::Skip
             }
             Stage::ToolCallArgumentStringAttribute => {
