@@ -1,10 +1,11 @@
+// Version 2026-12-15. Preserve grounding markers in V4.1 tool arguments.
 //! The DeepSeek V4.1 prompt encoding, [`DeepseekV41Encoding`].
 
 use deepseek_recipe_core::conversation::{Conversation, ReasoningEffort, ResponseFormat};
 use deepseek_recipe_core::json::stringify_python_style;
 use deepseek_recipe_core::messages::{InputMessage, ToolCall};
 use deepseek_recipe_core::prompt;
-use deepseek_recipe_core::prompt::Prompt;
+use deepseek_recipe_core::prompt::{Prompt, PromptFragment};
 use deepseek_recipe_core::special_tokens::{SpecialToken, SpecialTokens};
 use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
@@ -17,6 +18,16 @@ use crate::{EncodingError, PromptEncoding, RenderedPrompt, TokenizerEncoder};
 const TOOL_CALLS_BLOCK_NAME: &str = " calls";
 const TOOL_CALL_TAG_NAME: &str = " invoke";
 const TOOL_PARAMETER_TAG_NAME: &str = " parameter";
+
+/// An assistant-authored parameter key or serialized value. Write its grounding
+/// spans directly into the DSML prompt, leaving the tool name as plain text.
+struct ToolArgument<'a>(&'a EncodingComponents, &'a str);
+
+impl PromptFragment for ToolArgument<'_> {
+    fn push_into(&self, prompt: &mut Prompt) {
+        self.0.push_assistant_content(prompt, self.1);
+    }
+}
 
 fn reasoning_effort_template(effort: Option<ReasoningEffort>, score: Option<u8>) -> Prompt {
     let effort_score = match effort {
@@ -122,6 +133,8 @@ impl DeepseekV41Encoding {
                 if argument_index > 0 {
                     arguments.push_plain("\n");
                 }
+                let key = ToolArgument(&self.components, key);
+                let value = ToolArgument(&self.components, &value);
                 arguments += prompt!(
                     "<{dsml}{TOOL_PARAMETER_TAG_NAME} name=\"{key}\" string=\"{is_str}\">{value}</{dsml}{TOOL_PARAMETER_TAG_NAME}>"
                 );
