@@ -17,10 +17,10 @@ use crate::{EncodingError, RenderedPrompt, TokenizerEncoder};
 pub mod dsv4;
 pub mod dsv41;
 
-/// The special tokens that assistant content and reasoning content can
-/// contain: the grounding tokens. Rendering inserts each one found there as an
-/// explicit special token; every other special-token spelling in assistant
-/// content or reasoning content is plain text.
+/// The special tokens that assistant content, reasoning content, and V4.1
+/// tool-call argument keys and serialized values can contain: the grounding
+/// tokens. Rendering inserts each one found there as an explicit special token;
+/// every other special-token spelling in these strings is plain text.
 const ASSISTANT_SPECIAL_TOKENS: &[SpecialToken] = &[
     SpecialToken::Ref,
     SpecialToken::RefEnd,
@@ -164,7 +164,8 @@ struct EncodingComponents {
     tokenizer: Option<Arc<dyn TokenizerEncoder>>,
     special_tokens: Arc<dyn SpecialTokens>,
     /// Matches the spellings of [`ASSISTANT_SPECIAL_TOKENS`], in that order,
-    /// in assistant content and reasoning content.
+    /// in assistant content, reasoning content, and V4.1 tool-call argument
+    /// keys and serialized values.
     assistant_special_tokens: Arc<AhoCorasick>,
 }
 
@@ -208,9 +209,9 @@ impl EncodingComponents {
         Special(self.special_tokens.token(token))
     }
 
-    /// Append assistant content or reasoning content to `prompt`: each
-    /// assistant special token in it as an explicit special token, the rest as
-    /// plain text.
+    /// Append assistant content, reasoning content, or a V4.1 tool-call
+    /// argument key or serialized value to `prompt`: each assistant special
+    /// token in it as an explicit special token, the rest as plain text.
     fn push_assistant_content(&self, prompt: &mut Prompt, content: &str) {
         let mut cursor = 0;
         for matched in self.assistant_special_tokens.find_iter(content) {
@@ -222,6 +223,14 @@ impl EncodingComponents {
             cursor = matched.end();
         }
         prompt.push_plain(&content[cursor..]);
+    }
+
+    /// Build a [`Prompt`] from assistant text, promoting each assistant special
+    /// token to an explicit special token and keeping all other text plain.
+    fn assistant_content(&self, content: &str) -> Prompt {
+        let mut prompt = Prompt::new();
+        self.push_assistant_content(&mut prompt, content);
+        prompt
     }
 
     /// Encode a rendered prompt with the attached tokenizer.
@@ -656,5 +665,231 @@ mod tests {
         let contains = |needle: &[u32]| ids.windows(needle.len()).any(|window| window == needle);
         assert!(contains(&plain_ids(&format!("x<｜User｜>{IMAGE}"))));
         assert!(contains(&plain_ids("</think>")));
+    }
+
+    fn tool_call_message(name: &str, arguments: &str) -> InputMessage {
+        InputMessage::Assistant {
+            content: String::new(),
+            reasoning_content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "0".to_string(),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            }]),
+            prefix: false,
+        }
+    }
+
+    fn special_texts(rendered: &RenderedPrompt) -> Vec<String> {
+        rendered
+            .special_ranges
+            .iter()
+            .map(|range| rendered.prompt[range.clone()].to_string())
+            .collect()
+    }
+
+    fn grounding_markers() -> Vec<&'static str> {
+        ASSISTANT_SPECIAL_TOKENS
+            .iter()
+            .map(|token| token.default_str())
+            .collect()
+    }
+
+    #[test]
+    fn v41_grounding_tokens_in_tool_call_arguments_are_special() {
+        let tokenizer = v41_tokenizer();
+        let markers = grounding_markers();
+        let arguments = serde_json::Value::Object(
+            markers
+                .iter()
+                .map(|marker| {
+                    (
+                        marker.to_string(),
+                        serde_json::Value::String(marker.to_string()),
+                    )
+                })
+                .collect(),
+        )
+        .to_string();
+        for thinking_mode in [false, true] {
+            let conversation = Conversation {
+                messages: vec![user("u"), tool_call_message("f", &arguments)],
+                thinking_mode,
+                ..Conversation::default()
+            };
+            let rendered = DeepseekV41Encoding::new().render_conversation(&conversation);
+            let specials = special_texts(&rendered);
+            for &marker in &markers {
+                // Each marker appears once in its argument key and once in the
+                // string value; no template token is a grounding marker.
+                assert_eq!(
+                    specials
+                        .iter()
+                        .filter(|special| **special == marker)
+                        .count(),
+                    2,
+                    "rendering {marker:?} in thinking mode {thinking_mode}"
+                );
+            }
+
+            let ids = DeepseekV41Encoding::new()
+                .with_tokenizer(PromptTokenizer::new(&tokenizer))
+                .encode(&conversation)
+                .expect("the conversation encodes");
+            for &marker in &markers {
+                let id = tokenizer
+                    .token_to_id(marker)
+                    .expect("the grounding token exists");
+                assert_eq!(
+                    ids.iter().filter(|&&other| other == id).count(),
+                    2,
+                    "encoding {marker:?} in thinking mode {thinking_mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v41_grounding_tokens_in_serialized_tool_call_values_are_special() {
+        let tokenizer = v41_tokenizer();
+        let box_marker = SpecialToken::Box.default_str();
+        let arguments = serde_json::json!({
+            "nested": {"items": [box_marker, 1, true]},
+        })
+        .to_string();
+        let conversation = Conversation {
+            messages: vec![user("u"), tool_call_message("f", &arguments)],
+            ..Conversation::default()
+        };
+        let rendered = DeepseekV41Encoding::new().render_conversation(&conversation);
+        assert!(rendered.prompt.contains("string=\"false\""));
+        assert!(rendered.prompt.contains(box_marker));
+        let specials = special_texts(&rendered);
+        assert_eq!(
+            specials
+                .iter()
+                .filter(|special| special.as_str() == box_marker)
+                .count(),
+            1
+        );
+
+        let ids = DeepseekV41Encoding::new()
+            .with_tokenizer(PromptTokenizer::new(&tokenizer))
+            .encode(&conversation)
+            .expect("the conversation encodes");
+        let id = tokenizer
+            .token_to_id(box_marker)
+            .expect("the grounding token exists");
+        assert_eq!(ids.iter().filter(|&&other| other == id).count(), 1);
+    }
+
+    #[test]
+    fn v41_non_grounding_tool_call_argument_tokens_stay_plain() {
+        let tokenizer = v41_tokenizer();
+        let user_marker = SpecialToken::User.default_str();
+        let thinking_end_marker = SpecialToken::ThinkingEnd.default_str();
+        let dsml_marker = SpecialToken::Dsml.default_str();
+        let mut args = serde_json::Map::new();
+        args.insert(
+            user_marker.to_string(),
+            serde_json::Value::String(thinking_end_marker.to_string()),
+        );
+        args.insert(
+            "k".to_string(),
+            serde_json::Value::String(dsml_marker.to_string()),
+        );
+        let arguments = serde_json::Value::Object(args).to_string();
+        let control = Conversation {
+            messages: vec![
+                user("u"),
+                tool_call_message("f", r#"{"first": "a", "second": "b"}"#),
+            ],
+            ..Conversation::default()
+        };
+        let actual = Conversation {
+            messages: vec![user("u"), tool_call_message("f", &arguments)],
+            ..Conversation::default()
+        };
+        let control_rendered = DeepseekV41Encoding::new().render_conversation(&control);
+        let actual_rendered = DeepseekV41Encoding::new().render_conversation(&actual);
+        // The spelled tokens reach the prompt as text.
+        assert!(actual_rendered.prompt.contains(thinking_end_marker));
+        assert!(actual_rendered.prompt.contains(dsml_marker));
+        assert!(
+            actual_rendered
+                .prompt
+                .contains(&format!("name=\"{user_marker}\""))
+        );
+        // Promotion leaves the template's explicit special tokens unchanged.
+        assert_eq!(
+            special_texts(&actual_rendered),
+            special_texts(&control_rendered)
+        );
+
+        let ids = |conversation: &Conversation| {
+            DeepseekV41Encoding::new()
+                .with_tokenizer(PromptTokenizer::new(&tokenizer))
+                .encode(conversation)
+                .expect("the conversation encodes")
+        };
+        let control_ids = ids(&control);
+        let actual_ids = ids(&actual);
+        for marker in [user_marker, thinking_end_marker, dsml_marker] {
+            let id = tokenizer
+                .token_to_id(marker)
+                .expect("the special token exists");
+            assert_eq!(
+                actual_ids.iter().filter(|&&other| other == id).count(),
+                control_ids.iter().filter(|&&other| other == id).count(),
+                "encoding {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v41_grounding_tokens_outside_tool_call_arguments_stay_plain() {
+        let tokenizer = v41_tokenizer();
+        let markers = grounding_markers();
+        let ref_marker = SpecialToken::Ref.default_str();
+        let box_marker = SpecialToken::Box.default_str();
+        let point_marker = SpecialToken::Point.default_str();
+        let conversation = Conversation {
+            messages: vec![
+                user(&format!("{box_marker}u")),
+                tool_call_message(&format!("f{ref_marker}"), "{}"),
+                InputMessage::Tool {
+                    content: Prompt::plain(format!("{point_marker}r")),
+                    image_sources: Vec::new(),
+                    tool_call_id: Some("0".to_string()),
+                },
+            ],
+            ..Conversation::default()
+        };
+        let rendered = DeepseekV41Encoding::new().render_conversation(&conversation);
+        // The tool-call name, user text, and tool result keep the markers.
+        assert!(rendered.prompt.contains(ref_marker));
+        assert!(rendered.prompt.contains(box_marker));
+        assert!(rendered.prompt.contains(point_marker));
+        let specials = special_texts(&rendered);
+        for &marker in &markers {
+            assert!(
+                !specials.iter().any(|special| special.as_str() == marker),
+                "rendering {marker:?}"
+            );
+        }
+
+        let ids = DeepseekV41Encoding::new()
+            .with_tokenizer(PromptTokenizer::new(&tokenizer))
+            .encode(&conversation)
+            .expect("the conversation encodes");
+        for &marker in &markers {
+            let id = tokenizer
+                .token_to_id(marker)
+                .expect("the grounding token exists");
+            assert!(
+                !ids.contains(&id),
+                "encoding the plain {marker:?} as a special token"
+            );
+        }
     }
 }

@@ -119,6 +119,8 @@ impl DeepseekV41Encoding {
                     Some(value) => ("true", value.to_owned()),
                     None => ("false", stringify_python_style(value)),
                 };
+                let key = self.components.assistant_content(key);
+                let value = self.components.assistant_content(&value);
                 if argument_index > 0 {
                     arguments.push_plain("\n");
                 }
